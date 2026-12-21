@@ -1,0 +1,73 @@
+# Shopify rules (SHP)
+
+Detected automatically (`cdn.shopify.com`, `/cdn/shop/`, `Shopify.shop`).
+
+## How Shopify creates duplicates
+- Same product at `/products/handle`, `/collections/<any>/products/handle`, and `?variant=<id>`. Shopify canonicalises all to `/products/handle` — but only if the theme outputs `{{ canonical_url }}`.
+- Collection filters (`?filter.v.*`, `?sort_by=`), tag pages (`/collections/x/tag`), paginated `?page=N`, `/collections/all`, `/collections/vendors?q=`, `/collections/types?q=`.
+- `<shop>.myshopify.com` must 301 to the primary domain (Settings → Domains).
+
+## Rules
+| ID | Check | Sev | Fix |
+|---|---|---|---|
+| SHP-1 | Internal links to `/collections/x/products/y` | med | In `card-product.liquid` use `{{ card_product.url }}` without `\| within: collection` |
+| SHP-2 | Crawl test: `/collections/all/products/<h>` and `?variant=` canonical must equal `/products/<h>` | high | `<link rel="canonical" href="{{ canonical_url }}">` in `theme.liquid` |
+| SHP-3 | `?page=N` canonical → page 1 | low | Let `canonical_url` self-reference paginated pages |
+| SHP-4 | Filter/sort/tag URLs indexable | low/info | `{% if current_tags %}<meta name="robots" content="noindex,follow">{% endif %}` for tag pages; add `Disallow: /collections/*?*filter*` and `/*sort_by*` in robots.txt.liquid for filters |
+| SHP-5 | Legacy ScriptTag apps in `asyncLoad` | info/low (≥5) | Uninstall unused apps; ask vendors for app-embed blocks |
+| SHP-6 | Product page without Product JSON-LD or price | high/med | Dawn: `{{ product \| structured_data }}` or custom JSON-LD |
+| SHP-7 | Shopify CDN images without width | low | `{{ image \| image_url: width: 800 \| image_tag: widths: '400,800,1200', sizes: '(min-width: 990px) 50vw, 100vw' }}` |
+| SHP-8 | Default robots rules missing / sitemap children missing | low/info | `robots.txt.liquid` must keep `{%- for group in robots.default_groups -%}{{ group.user_agent }}{%- for rule in group.rules -%}{{ rule }}{%- endfor -%}…` |
+| SHP-9 | `.myshopify.com` not 301 to primary | high | Settings → Domains → set primary, redirect all |
+| SHP-10 | No BreadcrumbList on product/collection | low | Add BreadcrumbList JSON-LD in `main-product` / `main-collection` |
+
+## Snippets
+
+**Canonical + pagination-safe robots (layout/theme.liquid `<head>`):**
+```liquid
+<link rel="canonical" href="{{ canonical_url }}">
+{%- if template contains 'search' or current_tags or request.path contains '/collections/vendors' -%}
+  <meta name="robots" content="noindex,follow">
+{%- endif -%}
+```
+
+**Product JSON-LD with variants (sections/main-product.liquid):**
+```liquid
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "Product",
+  "name": {{ product.title | json }},
+  "url": {{ request.origin | append: product.url | json }},
+  "image": [{% for m in product.images limit: 5 %}{{ m | image_url: width: 1200 | prepend: 'https:' | json }}{% unless forloop.last %},{% endunless %}{% endfor %}],
+  "description": {{ product.description | strip_html | strip_newlines | truncate: 500 | json }},
+  "brand": {"@type": "Brand", "name": {{ product.vendor | json }}},
+  "sku": {{ product.selected_or_first_available_variant.sku | json }},
+  "offers": [{% for v in product.variants %}{
+    "@type": "Offer",
+    "sku": {{ v.sku | json }},
+    "price": {{ v.price | divided_by: 100.0 | json }},
+    "priceCurrency": {{ cart.currency.iso_code | json }},
+    "availability": "https://schema.org/{% if v.available %}InStock{% else %}OutOfStock{% endif %}",
+    "url": {{ request.origin | append: v.url | json }}
+  }{% unless forloop.last %},{% endunless %}{% endfor %}]
+}
+</script>
+```
+If a reviews app (Judge.me, Loox, Yotpo…) also outputs Product JSON-LD, disable one (SCH-5) or merge ratings via the app's metafields.
+
+**BreadcrumbList (product):**
+```liquid
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[
+ {"@type":"ListItem","position":1,"name":"Home","item":{{ request.origin | json }}},
+ {%- if collection -%}{"@type":"ListItem","position":2,"name":{{ collection.title | json }},"item":{{ request.origin | append: collection.url | json }}},{%- endif -%}
+ {"@type":"ListItem","position":{% if collection %}3{% else %}2{% endif %},"name":{{ product.title | json }}}
+]}
+</script>
+```
+
+**Hero image (LCP) eager:**
+```liquid
+{{ section.settings.image | image_url: width: 1600 | image_tag: loading: 'eager', fetchpriority: 'high', widths: '600,1000,1600', sizes: '100vw' }}
+```

@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 
 VERSION = "2.0.0"
-UA_DEFAULT = f"Mozilla/5.0 (compatible; ShopifySEOAudit/{VERSION}; +https://github.com/hashdevelopers/shopify-seo-audit)"
+UA_DEFAULT = f"Mozilla/5.0 (compatible; ShopifySEOAudit/{VERSION}; +https://github.com/hashdevelopers2018/shopify-seo-audit)"
 SEV_W = {"high": 10, "med": 4, "low": 1, "info": 0}
 ORDER = {"high": 0, "med": 1, "low": 2, "info": 3}
 GENERIC_ANCHORS = {"click here", "here", "read more", "more", "learn more", "link", "this", "this page",

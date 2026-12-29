@@ -12,13 +12,13 @@ Examples
 
 Rule IDs are documented in references/*.md.
 """
-import argparse, gzip, json, os, re, sys, time, zlib, threading
+import argparse, csv, gzip, io, json, os, re, sys, time, zlib, threading
 import urllib.request, urllib.parse, urllib.robotparser, urllib.error
 from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 UA_DEFAULT = f"Mozilla/5.0 (compatible; ShopifySEOAudit/{VERSION}; +https://github.com/hashdevelopers2018/shopify-seo-audit)"
 SEV_W = {"high": 10, "med": 4, "low": 1, "info": 0}
 ORDER = {"high": 0, "med": 1, "low": 2, "info": 3}
@@ -111,6 +111,8 @@ FIX = {
     "SHP-8": "Restore Shopify default robots rules in robots.txt.liquid (keep {{ group.rules }}).",
     "SHP-9": "The .myshopify.com domain must 301 to the primary domain.",
     "SHP-10": "Add BreadcrumbList JSON-LD on product and collection pages.",
+    "SHP-11": "Review redirects.csv / redirects-review.csv, then import: Content → Menus → URL redirects → Import.",
+    "SHP-12": "Edit the existing redirect so it points straight at a live page (one hop, no loop).",
     "SIT-1": "Fix or remove broken internal links.",
     "SIT-2": "Link orphan pages from navigation, collections or related content.",
     "SIT-3": "Sitemap should only list 200, indexable, self-canonical URLs.",
@@ -804,6 +806,391 @@ def crawl(start, a):
     return origin, pages, site, sm_list
 
 
+# ---------------------------------------------------------------- dead product URLs (SHP-11 / SHP-12)
+# Idea by Andrew Blase Obrigewitsch.
+# Live crawls can't see deleted pages, so the user supplies old URLs (Search Console / backlink exports).
+# Read-only: nothing here writes to the store.
+URL_COLS = ["url", "urls", "page url", "page", "pages", "target url", "target page", "target pages", "top target pages",
+            "top linked pages", "linked page", "address", "landing page", "landing pages", "target", "page address"]
+SITES_COLS = ["linking sites", "referring domains", "ref domains", "ref. domains", "linking root domains",
+              "root domains", "referring sites", "linking domains", "domains", "domain rating referring domains"]
+LINKS_COLS = ["incoming links", "backlinks", "external links", "external backlinks", "links", "inbound links",
+              "total backlinks", "linking pages"]
+SOURCE_COLS = ["source url", "referring page url", "referring page", "source", "source page", "from url",
+               "linking page", "linking url", "referring url"]
+PRODUCT_PATH = re.compile(r"^(?P<loc>/[a-z]{2}(?:-[a-z]{2})?)?(?:/collections/[^/]+)?/products/(?P<handle>[^/]+)$")
+BACKOFF = [2, 5, 10]          # seconds between retries for 429/5xx/timeouts (tests set to zeros)
+MATCH_STOP = set("and the for with of a an in by on new sale shop buy product products item items set pack "
+                 "collection collections all".split())
+NO_TARGET_COLLECTIONS = {"all", "frontpage", "home", "all-products", "shop", "shop-all", "products"}
+EXPORT_HELP = """How to get old URL exports for the dead product URL check (--old-urls):
+  1. Search Console → Indexing → Pages → "Not found (404)" → Export (CSV)
+  2. Search Console → Links → External links → Top linked pages → More → Export (CSV)  [has linking sites]
+  3. Ahrefs (Best by links / Broken backlinks), Semrush (Indexed pages / Backlinks) or Moz (Top pages) → CSV
+  4. Any text or CSV file with one old URL per line
+Then run: seo_audit.py https://store.com --old-urls gsc-404.csv --old-urls top-linked.csv"""
+
+
+class PasswordProtected(Exception):
+    pass
+
+
+def http_get(url, ua, timeout=20):
+    """One request, no redirect following. Returns (status, headers_lower, body). Raises on network errors."""
+    req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept-Encoding": "gzip, deflate",
+                                               "Accept": "text/html,application/json,*/*;q=0.8"})
+    try:
+        r = OPENER.open(req, timeout=timeout)
+        code = r.status
+    except urllib.error.HTTPError as e:
+        r, code = e, e.code
+    hdrs = {k.lower(): v for k, v in r.headers.items()}
+    raw = b"" if code in (301, 302, 303, 307, 308) else r.read()
+    try:
+        if "gzip" in hdrs.get("content-encoding", ""): raw = gzip.decompress(raw)
+        elif "deflate" in hdrs.get("content-encoding", ""): raw = zlib.decompress(raw)
+    except Exception:
+        pass
+    r.close()
+    return code, hdrs, raw.decode(r.headers.get_content_charset() or "utf-8", "replace")
+
+
+def get_with_retry(url, ua, delay=0.0):
+    """http_get with backoff on 429/5xx/network errors. Returns (status|None, headers, body, note)."""
+    note = ""
+    for attempt in range(len(BACKOFF) + 1):
+        if delay: time.sleep(delay)
+        try:
+            st, h, b = http_get(url, ua)
+        except Exception as e:
+            st, h, b, note = None, {}, "", f"{type(e).__name__}: {e}"
+        if st is not None and st != 429 and st < 500:
+            return st, h, b, ""
+        if st is not None: note = f"HTTP {st}"
+        if attempt < len(BACKOFF):
+            wait = BACKOFF[attempt]
+            ra = (h or {}).get("retry-after", "")
+            if st == 429 and ra.isdigit(): wait = max(wait, min(int(ra), 30))
+            time.sleep(wait)
+    return None, {}, "", note
+
+
+def is_password_page(status, headers, body, location=""):
+    if urllib.parse.urlparse(location).path.rstrip("/") == "/password": return True
+    return status == 200 and bool(re.search(r'template-password|action="/password"|id="password-form"|'
+                                            r'name="form_type" value="storefront_password"', body or ""))
+
+
+def _num(v):
+    v = (v or "").strip().replace(",", "").replace(" ", "")
+    return int(float(v)) if re.fullmatch(r"\d+(\.\d+)?", v) else None
+
+
+def _pick(header, names):
+    norm_h = [re.sub(r"\s+", " ", h.strip().strip('"').lstrip("\ufeff").lower()) for h in header]
+    for n in names:
+        if n in norm_h: return norm_h.index(n)
+    return None
+
+
+def read_old_url_file(path):
+    """Parse one export. Returns list of dicts: raw, sites (int|None), links (int|None), source. Columns by header name."""
+    with open(path, encoding="utf-8-sig", errors="replace") as fh:
+        text = fh.read()
+    lines = [l for l in text.splitlines() if l.strip()]
+    if not lines: return []
+    try:
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t")
+    except csv.Error:
+        dialect = csv.excel
+    rows = list(csv.reader(io.StringIO(text), dialect))
+    rows = [r for r in rows if any(c.strip() for c in r)]
+    header = rows[0]
+    ui = _pick(header, URL_COLS)
+    if ui is None:  # plain list (no header we know): first URL-ish cell of each row
+        out = []
+        for r in rows:
+            cell = next((c.strip() for c in r if re.match(r"(https?://|/)\S+", c.strip())), None)
+            if cell: out.append({"raw": cell, "sites": None, "links": None, "source": None})
+        return out
+    si, li, src = _pick(header, SITES_COLS), _pick(header, LINKS_COLS), _pick(header, SOURCE_COLS)
+    if src is not None and src == ui: src = None
+    out = []
+    for r in rows[1:]:
+        if ui >= len(r) or not r[ui].strip(): continue
+        out.append({"raw": r[ui].strip(),
+                    "sites": _num(r[si]) if si is not None and si < len(r) else None,
+                    "links": _num(r[li]) if li is not None and li < len(r) else None,
+                    "source": r[src].strip() if src is not None and src < len(r) else None})
+    return out
+
+
+def _bare(host):
+    return host.lower().split(":")[0].removeprefix("www.")
+
+
+def normalise_old_urls(entries, origin):
+    """Strip domain/query/fragment/trailing slash, keep audited domain, de-duplicate, merge link counts.
+    Returns (rows dict path->row, stats)."""
+    host = _bare(urllib.parse.urlparse(origin).netloc)
+    rows, stats = {}, Counter()
+    per_link = defaultdict(set)   # path -> linking domains, for per-backlink exports
+    for e in entries:
+        raw = e["raw"]
+        u = urllib.parse.urlparse(raw if "://" in raw or raw.startswith("/") else "https://" + raw)
+        if u.netloc and _bare(u.netloc) != host:
+            stats["other_domain"] += 1; continue
+        path = urllib.parse.unquote(u.path or "/").lower()
+        path = re.sub(r"/{2,}", "/", path)
+        if len(path) > 1: path = path.rstrip("/")
+        m = PRODUCT_PATH.match(path)
+        if not m:
+            stats["not_product"] += 1; continue
+        row = rows.setdefault(path, {"path": path, "match_path": (m.group("loc") or "") + "/products/" + m.group("handle"),
+                                     "handle": m.group("handle"), "sites": None, "links": None, "inputs": 0})
+        row["inputs"] += 1
+        if row["inputs"] > 1: stats["duplicates"] += 1
+        for k in ("sites", "links"):
+            if e.get(k) is not None: row[k] = max(row[k] or 0, e[k])
+        if e.get("source"):
+            sh = _bare(urllib.parse.urlparse(e["source"] if "://" in e["source"] else "https://" + e["source"]).netloc)
+            if sh: per_link[path].add(sh)
+    for path, doms in per_link.items():
+        rows[path]["sites"] = max(rows[path]["sites"] or 0, len(doms))
+    stats["unique"] = len(rows)
+    return rows, stats
+
+
+def classify_url(origin, path, ua, delay=0.0, max_hops=10):
+    """Request an old URL hop by hop. Returns dict: state live|redirected|dead|unverified, status, chain, issue, final."""
+    url, seen, chain = origin + path, set(), []
+    for _ in range(max_hops + 1):
+        seen.add(url)
+        st, h, body, note = get_with_retry(url, ua, delay)
+        if st is None:
+            return {"state": "unverified", "status": None, "chain": chain, "issue": None, "final": url, "note": note}
+        loc = urllib.parse.urljoin(url, h.get("location", "")) if st in (301, 302, 303, 307, 308) else ""
+        if is_password_page(st, h, body, loc):
+            raise PasswordProtected(origin)
+        if loc:
+            chain.append((st, url))
+            if loc in seen:
+                return {"state": "redirected", "status": st, "chain": chain, "issue": "loop", "final": loc}
+            url = loc
+            continue
+        if st == 200:
+            if chain:
+                return {"state": "redirected", "status": 200, "chain": chain,
+                        "issue": "chain" if len(chain) > 1 else None, "final": url}
+            return {"state": "live", "status": 200, "chain": [], "issue": None, "final": url}
+        if st in (404, 410):
+            if chain:
+                return {"state": "redirected", "status": st, "chain": chain, "issue": "ends_404", "final": url}
+            return {"state": "dead", "status": st, "chain": [], "issue": None, "final": url}
+        return {"state": "unverified", "status": st, "chain": chain, "issue": None, "final": url, "note": f"HTTP {st}"}
+    return {"state": "redirected", "status": None, "chain": chain, "issue": "loop", "final": url}
+
+
+def _json_pages(origin, kind, ua, delay, max_pages=40):
+    items = []
+    for page in range(1, max_pages + 1):
+        st, h, body, _ = get_with_retry(f"{origin}/{kind}.json?limit=250&page={page}", ua, delay)
+        if st != 200: return items if items else None
+        try:
+            batch = json.loads(body).get(kind, [])
+        except ValueError:
+            return items if items else None
+        items += batch
+        if len(batch) < 250: break
+    return items
+
+
+def load_catalog(origin, ua, delay=0.0):
+    """Live products and collections from /products.json and /collections.json, sitemap as fallback."""
+    prods = _json_pages(origin, "products", ua, delay)
+    colls = _json_pages(origin, "collections", ua, delay)
+    src = "products.json/collections.json"
+    if prods is None or colls is None:
+        src = "sitemap"
+        handles = {"products": set(), "collections": set()}
+        queue, seen = [origin + "/sitemap.xml"], set()
+        while queue and len(seen) < 200:
+            sm = queue.pop(0)
+            if sm in seen: continue
+            seen.add(sm)
+            st, h, xml, _ = get_with_retry(sm, ua, delay)
+            if st != 200: continue
+            for loc in re.findall(r"<loc>\s*(.*?)\s*</loc>", xml):
+                loc = loc.replace("&amp;", "&")
+                if "<sitemapindex" in xml:
+                    if re.search(r"sitemap_(products|collections)", loc): queue.append(loc)
+                    continue
+                m = re.search(r"/(products|collections)/([^/?#]+)/?$", urllib.parse.urlparse(loc).path)
+                if m: handles[m.group(1)].add(m.group(2))
+        if prods is None: prods = [{"handle": x, "title": x.replace("-", " ")} for x in sorted(handles["products"])]
+        if colls is None: colls = [{"handle": x, "title": x.replace("-", " ")} for x in sorted(handles["collections"])]
+    return {"products": prods or [], "collections": colls or [], "source": src}
+
+
+def _tokens(*parts):
+    toks = set()
+    for p in parts:
+        for t in re.split(r"[^a-z0-9]+", (p or "").lower()):
+            if t and t not in MATCH_STOP and not (t.isdigit() and len(t) < 2): toks.add(_singular(t))
+    return toks
+
+
+def _singular(t):
+    if len(t) > 4 and re.search(r"(ss|x|ch|sh)es$", t): return t[:-2]
+    if len(t) > 3 and t.endswith("s") and not t.endswith("ss"): return t[:-1]
+    return t
+
+
+def _base_handle(h):
+    return re.sub(r"(-(\d{1,2}|new|v\d+|copy|old|20\d\d))+$", "", h)
+
+
+def suggest_target(handle, catalog):
+    """Return (target_path|None, confidence high|medium|low|None, reason). Never homepage or /collections/all."""
+    old = _tokens(handle)
+    base = _base_handle(handle)
+    best_p, best_ps = None, 0.0
+    for p in catalog["products"]:
+        ph = p.get("handle", "")
+        if not ph: continue
+        if ph != handle and (_base_handle(ph) == base or ph == base):
+            return f"/products/{ph}", "high", f"live product '{ph}' is the same item under a new handle"
+        pt = _tokens(ph, p.get("title"))
+        if not old or not pt: continue
+        j = len(old & pt) / len(old | pt)
+        brand = _tokens(p.get("vendor"))
+        if brand and brand <= old: j += 0.1
+        if j > best_ps: best_p, best_ps = p, j
+    if best_p and best_ps >= 0.75 and len(old & _tokens(best_p["handle"], best_p.get("title"))) >= 2:
+        return f"/products/{best_p['handle']}", "high", f"live product '{best_p['handle']}' shares most words with the old handle"
+    # signals from similar live products: brand and type
+    votes = Counter()
+    for p in catalog["products"]:
+        pt = _tokens(p.get("handle"), p.get("title"))
+        if old & pt and len(old & pt) / max(len(old), 1) >= 0.25:
+            for k in ("vendor", "product_type"):
+                if p.get(k): votes[(k, p[k])] += 1
+    best_c, best_cs, best_reason = None, 0.0, ""
+    for c in catalog["collections"]:
+        ch = c.get("handle", "")
+        if not ch or ch in NO_TARGET_COLLECTIONS: continue
+        ct = _tokens(ch, c.get("title"))
+        if not ct: continue
+        shared = old & ct
+        score = len(shared) / len(ct) if shared else 0.0
+        reason = f"collection '{ch}' matches words {sorted(shared)}" if shared else ""
+        for (k, v), n in votes.most_common(4):
+            vt = _tokens(v)
+            if vt and vt <= ct and score < 0.7:
+                score, reason = 0.7, f"collection '{ch}' matches the {'brand' if k == 'vendor' else 'product type'} '{v}' of similar live products"
+        if score > best_cs: best_c, best_cs, best_reason = ch, score, reason
+    if best_c and best_cs >= 0.66:
+        return f"/collections/{best_c}", "medium", best_reason
+    if best_c and best_cs >= 0.34:
+        return f"/collections/{best_c}", "low", best_reason
+    if best_p and best_ps >= 0.5:
+        return f"/products/{best_p['handle']}", "medium", f"live product '{best_p['handle']}' is a partial word match"
+    return None, None, "no live product or collection matches the old handle"
+
+
+def dead_url_check(origin, files, ua, out_dir=".", delay=0.2, workers=2):
+    """Run the SHP-11/SHP-12 check. Returns dict with rows, findings, totals, csv paths."""
+    st, h, body, _ = get_with_retry(origin + "/", ua, delay)
+    if is_password_page(st or 0, h, body, urllib.parse.urljoin(origin + "/", h.get("location", "")) if st in (301, 302, 303, 307, 308) else ""):
+        raise PasswordProtected(origin)
+    entries = []
+    for fp in files:
+        entries += read_old_url_file(fp)
+    rows, stats = normalise_old_urls(entries, origin)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        results = list(ex.map(lambda p: classify_url(origin, p, ua, delay), list(rows)))
+    for path, res in zip(list(rows), results):
+        rows[path].update(res)
+    dead = [r for r in rows.values() if r["state"] == "dead"]
+    catalog = load_catalog(origin, ua, delay) if dead else {"products": [], "collections": [], "source": "-"}
+    checked = {}
+    for r in dead:
+        tgt, conf, reason = suggest_target(r["handle"], catalog)
+        if tgt:
+            if tgt not in checked:
+                checked[tgt] = classify_url(origin, tgt, ua, delay)["state"] == "live"
+            if not checked[tgt]:
+                tgt, conf, reason = None, None, f"suggested target {tgt} did not return 200"
+        r.update(target=tgt, confidence=conf, reason=reason)
+    f = []
+    for r in sorted(dead, key=lambda r: (-(r["sites"] or 0), r["sites"] is None, r["path"])):
+        known = r["sites"] is not None or r["links"] is not None
+        has_links = (r["sites"] or 0) > 0 or (r["links"] or 0) > 0
+        sev = "high" if has_links else ("low" if known else "med")
+        n = "unknown" if r["sites"] is None else r["sites"]
+        add(f, "SHP-11", sev, f"Dead product URL {r['path']} ({r['status']}) — linking sites: {n}")
+    for r in rows.values():
+        if r["state"] == "redirected" and r["issue"]:
+            hops = " -> ".join(f"{c}:{urllib.parse.urlparse(u).path}" for c, u in r["chain"])
+            if r["issue"] == "loop": add(f, "SHP-12", "high", f"Redirect loop on old URL {r['path']}: {hops}")
+            elif r["issue"] == "ends_404": add(f, "SHP-12", "high", f"Old URL {r['path']} redirects to a {r['status']}: {hops} -> {urllib.parse.urlparse(r['final']).path}")
+            else: add(f, "SHP-12", "med", f"Redirect chain ({len(r['chain'])} hops) on old URL {r['path']}: {hops}")
+        if r["state"] == "unverified":
+            add(f, "SHP-11", "info", f"Could not verify {r['path']} ({r.get('note') or r.get('status')}) — not counted as dead")
+    os.makedirs(out_dir, exist_ok=True)
+    main_csv, review_csv = os.path.join(out_dir, "redirects.csv"), os.path.join(out_dir, "redirects-review.csv")
+    ordered = sorted(dead, key=lambda r: (-(r["sites"] or 0), r["path"]))
+    with open(main_csv, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh); w.writerow(["Redirect from", "Redirect to"])
+        for r in ordered:
+            if r["confidence"] == "high": w.writerow([r["path"], r["target"]])
+    with open(review_csv, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh); w.writerow(["Redirect from", "Redirect to", "Confidence", "Reason", "Linking sites"])
+        for r in ordered:
+            if r["confidence"] != "high":
+                w.writerow([r["path"], r["target"] or "", r["confidence"] or "none", r["reason"],
+                            "unknown" if r["sites"] is None else r["sites"]])
+    totals = {"input_urls": len(entries), "unique_product_urls": stats["unique"], "duplicates": stats["duplicates"],
+              "other_domain": stats["other_domain"], "not_product_skipped": stats["not_product"],
+              "live": sum(r["state"] == "live" for r in rows.values()),
+              "redirected": sum(r["state"] == "redirected" for r in rows.values()),
+              "unverified": sum(r["state"] == "unverified" for r in rows.values()),
+              "dead": len(dead), "dead_with_backlinks": sum(1 for r in dead if (r["sites"] or 0) > 0 or (r["links"] or 0) > 0),
+              "linking_sites_affected": sum(r["sites"] or 0 for r in dead),
+              "dead_unknown_links": sum(1 for r in dead if r["sites"] is None and r["links"] is None),
+              "high": sum(r["confidence"] == "high" for r in dead)}
+    return {"rows": list(rows.values()), "dead": ordered, "findings": f, "totals": totals, "catalog_source": catalog["source"],
+            "csv": main_csv, "review_csv": review_csv}
+
+
+def dead_markdown(d):
+    if d is None: return []
+    if d.get("not_run"):
+        return ["", "## Dead product URLs with backlinks (SHP-11): not run", "",
+                "This check needs old URLs, because a live crawl can't find deleted pages. It was skipped, **not passed**.", "",
+                "```", EXPORT_HELP, "```"]
+    t = d["totals"]
+    L = ["", "## Dead product URLs with backlinks (SHP-11)", "",
+         f"Old product URLs checked: {t['unique_product_urls']} · dead: **{t['dead']}** · dead with backlinks: "
+         f"**{t['dead_with_backlinks']}** · linking sites affected: **{t['linking_sites_affected']}**"
+         + (f" (+{t['dead_unknown_links']} dead URLs with unknown link counts)" if t['dead_unknown_links'] else ""), "",
+         f"Also: {t['live']} live, {t['redirected']} already redirected, {t['unverified']} unverified (never counted as dead), "
+         f"{t['duplicates']} duplicates merged, {t['not_product_skipped']} non-product URLs skipped, "
+         f"{t['other_domain']} other-domain URLs ignored. Live catalogue from {d['catalog_source']}.", ""]
+    if d["dead"]:
+        L += ["| Dead URL | Status | Linking sites | Suggested target | Confidence | Reason |", "|---|---|---|---|---|---|"]
+        for r in d["dead"]:
+            L.append(f"| {r['path']} | {r['status']} | {'unknown' if r['sites'] is None else r['sites']} | "
+                     f"{r['target'] or '— (manual review)'} | {r['confidence'] or 'none'} | {r['reason'].replace('|', '/')} |")
+    L += ["", f"Files: `{d['csv']}` ({t['high']} high-confidence row{'s' if t['high'] != 1 else ''}, ready to import) and `{d['review_csv']}` "
+              "(medium, low and no-match rows to check by hand).", "",
+          "**Import:** Shopify admin → Content → Menus → URL redirects → Import → choose `redirects.csv`.", "",
+          "- A Shopify redirect only works when the old URL no longer loads a page. If the product is back, the redirect is ignored.",
+          "- Archived and draft products are hidden from the storefront too, so their URLs need redirects just like deleted ones.",
+          "- This check is read-only. Nothing was changed on the store; you review and import the CSV."]
+    return L
+
+
 # ---------------------------------------------------------------- reporting
 def page_score(p):
     return max(0, 100 - sum(SEV_W[x["severity"]] for x in p["findings"]))
@@ -819,7 +1206,7 @@ def group(pages, site):
     return sorted(agg.items(), key=lambda kv: (ORDER[kv[0][0]], -kv[1]["n"]))
 
 
-def markdown(origin, pages, site, psi, sm_list):
+def markdown(origin, pages, site, psi, sm_list, dead=None):
     html_pages = [p for p in pages if p.get("html") and p.get("status") == 200]
     scores = [page_score(p) for p in html_pages] or [0]
     sev = Counter(x["severity"] for p in pages for x in p["findings"]) + Counter(x["severity"] for x in site)
@@ -844,6 +1231,7 @@ def markdown(origin, pages, site, psi, sm_list):
             cur = s; L += ["", f"## {names[s]} ({s})", "", "| Rule | Count | Example | Fix |", "|---|---|---|---|"]
         u, m = g["examples"][0]
         L.append(f"| {rule} | {g['n']} | {m[:140].replace('|', '/')}<br><sub>{u}</sub> | {FIX.get(rule, '')} |")
+    L += dead_markdown(dead)
     L += ["", "## Pages", "", "| URL | Status | Score | Title chars | Desc chars | Words | Depth |", "|---|---|---|---|---|---|---|"]
     for p in sorted(pages, key=lambda p: page_score(p) if p.get("html") else 999)[:300]:
         L.append(f"| {p['url']} | {p.get('status')} | {page_score(p) if p.get('html') else '–'} | "
@@ -869,6 +1257,9 @@ def main():
     ap.add_argument("--psi-key", default=os.environ.get("PSI_API_KEY"))
     ap.add_argument("--psi-limit", type=int, default=3)
     ap.add_argument("--detail", action="store_true", help="per-page findings in console output")
+    ap.add_argument("--old-urls", action="append", default=[], metavar="FILE",
+                    help="old URL export (GSC 404 / Top linked pages, Ahrefs/Semrush/Moz CSV, or a plain list); repeatable")
+    ap.add_argument("--redirects-dir", default=".", help="where to write redirects.csv and redirects-review.csv")
     ap.add_argument("--json"); ap.add_argument("--md")
     ap.add_argument("--ua", default=UA_DEFAULT)
     ap.add_argument("--version", action="version", version=VERSION)
@@ -917,6 +1308,23 @@ def main():
                 except Exception as e:
                     print(f"PSI failed for {u}: {e}", file=sys.stderr)
 
+    # dead product URLs (needs user-supplied exports)
+    dead = None
+    if urls:
+        origin0 = "{0.scheme}://{0.netloc}".format(urllib.parse.urlparse(urls[0]))
+        if a.old_urls:
+            try:
+                dead = dead_url_check(origin0, a.old_urls, a.ua, a.redirects_dir, a.delay, min(a.workers, 2))
+                all_site += dead["findings"]
+            except PasswordProtected:
+                print(f"STOP: {origin0} shows a password page. Remove the storefront password (or audit after launch); "
+                      "dead URL results would be wrong.", file=sys.stderr)
+                sys.exit(2)
+        else:
+            dead = {"not_run": True}
+    elif a.old_urls:
+        print("--old-urls needs a store URL target, e.g. seo_audit.py https://store.com --old-urls gsc.csv", file=sys.stderr)
+
     # console
     html_pages = [p for p in all_pages if p.get("html") or not re.match(r"https?://", p["requested"])]
     for p in all_pages:
@@ -934,15 +1342,26 @@ def main():
     for (s, rule, _), g in group(all_pages if a.crawl else [], all_site):
         u, m = g["examples"][0]
         print(f"  [{s.upper():4}] {rule:6} x{g['n']:<4} {m[:160]}  <{u}>")
+    if dead and dead.get("not_run"):
+        print("\nSHP-11 dead product URL check: NOT RUN (no --old-urls file) — skipped, not passed.\n" + EXPORT_HELP)
+    elif dead:
+        t = dead["totals"]
+        print(f"\nSHP-11 dead product URLs: {t['dead']} dead ({t['dead_with_backlinks']} with backlinks, "
+              f"{t['linking_sites_affected']} linking sites), {t['unverified']} unverified, {t['redirected']} already redirected")
+        for r in dead["dead"][:15]:
+            print(f"  {r['path']}  sites={'unknown' if r['sites'] is None else r['sites']}  -> "
+                  f"{r['target'] or '(manual review)'}  [{r['confidence'] or 'none'}] {r['reason']}")
+        print(f"  Wrote {dead['csv']} ({t['high']} rows) and {dead['review_csv']}. "
+              "Import: Shopify admin → Content → Menus → URL redirects → Import.")
     print("\nManual: site: query, URL Inspection, content quality/originality/freshness, image quality, link trust.")
     if a.json:
         with open(a.json, "w") as fh:
             json.dump({"version": VERSION, "origins": [o for o, _ in origins], "pages": all_pages,
-                       "site": all_site, "psi": psi}, fh, indent=1, default=str)
+                       "site": all_site, "psi": psi, "dead_urls": dead}, fh, indent=1, default=str)
     if a.md:
         o = origins[0][0] if origins else "local files"
         sm = origins[0][1] if origins else []
-        with open(a.md, "w") as fh: fh.write(markdown(o, all_pages, all_site, psi, sm))
+        with open(a.md, "w") as fh: fh.write(markdown(o, all_pages, all_site, psi, sm, dead))
         print(f"Markdown report: {a.md}")
 
 

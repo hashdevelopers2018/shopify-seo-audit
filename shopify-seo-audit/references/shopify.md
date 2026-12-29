@@ -21,6 +21,39 @@ Detected automatically (`cdn.shopify.com`, `/cdn/shop/`, `Shopify.shop`).
 | SHP-9 | `.myshopify.com` not 301 to primary | high | Settings → Domains → set primary, redirect all |
 | SHP-10 | No BreadcrumbList on product/collection | low | Add BreadcrumbList JSON-LD in `main-product` / `main-collection` |
 
+## Dead product URLs with backlinks (SHP-11, SHP-12)
+Idea by Andrew Blase Obrigewitsch.
+
+Deleted, archived, draft or unpublished products return 404, but other sites keep linking to them. A crawl can't find
+those pages, so the check reads old URLs the user exports (`--old-urls`, repeatable):
+
+| Source | Where | Gives |
+|---|---|---|
+| Search Console 404s | Indexing → Pages → Not found (404) → Export | URLs |
+| Search Console links | Links → External links → Top linked pages → Export | URLs + linking sites |
+| Ahrefs / Semrush / Moz | Best by links, Broken backlinks, Indexed pages, Backlinks, Top pages | URLs + referring domains (or per-link rows) |
+| Plain list | .txt/.csv, one URL per line | URLs |
+
+Columns are found by header name (URL: `URL`, `Target page`, `Page URL`, `Target url`…; sites: `Linking sites`,
+`Referring domains`…; per-link exports with `Source url` are counted as distinct linking domains). Missing counts are
+reported as **unknown**, never 0.
+
+How it works (read-only):
+1. Strip domain, query, fragment, trailing slash; de-duplicate; keep the audited domain; product URLs only
+   (`/collections/x/products/y` keeps its own row but is matched as `/products/y`). Other URLs are counted as skipped.
+2. Request each URL hop by hop: 200 live (ignored) · 301/302/308 already redirected (SHP-12: loop or target 404 = high,
+   chain = med) · 404/410 dead · 429/5xx/timeout retried with backoff, then **unverified** (never counted dead) ·
+   password page = stop.
+3. Suggest a target from live products/collections (`/products.json`, `/collections.json`, sitemap fallback):
+   replacement product = **high**; closest collection by handle/title words, brand or product type = **medium/low**;
+   otherwise blank. Never the homepage or `/collections/all`. Every target must return 200.
+4. Severity: dead URL with external links = high, unknown links = med, no links = low.
+
+Outputs: `redirects.csv` (`Redirect from,Redirect to`, relative paths, high only) and `redirects-review.csv`
+(+ Confidence, Reason, Linking sites). Import: **Shopify admin → Content → Menus → URL redirects → Import**.
+A Shopify redirect only works when the old URL no longer loads a page. Archived and draft products are hidden from the
+storefront too, so they need redirects just like deleted ones.
+
 ## Snippets
 
 **Canonical + pagination-safe robots (layout/theme.liquid `<head>`):**

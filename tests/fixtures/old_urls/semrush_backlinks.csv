@@ -1,0 +1,5 @@
+Source url,Target url,Anchor
+https://blog-a.com/post,https://demo.com/products/chain-item,link
+https://www.blog-b.com/x,https://demo.com/products/chain-item,link
+https://blog-a.com/other,https://demo.com/products/chain-item,link
+https://blog-c.com/y,https://demo.com/products/dead-redirect-item,link

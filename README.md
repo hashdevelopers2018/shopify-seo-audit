@@ -10,7 +10,7 @@ Works two ways:
 python3 shopify-seo-audit/scripts/seo_audit.py https://yourstore.com --crawl --md report.md
 ```
 
-## What it checks (90+ rules)
+## What it checks (95+ rules)
 
 | Area | Highlights |
 |---|---|
@@ -21,6 +21,7 @@ python3 shopify-seo-audit/scripts/seo_audit.py https://yourstore.com --crawl --m
 | **International** | hreflang code validity (`en-UK` ✗), self-reference, x-default, reciprocity |
 | **Site crawl** | broken internal links, orphan pages, click depth, sitemap hygiene (non-200 / redirected / noindex / non-canonical URLs), pages missing from the sitemap, duplicate titles/descriptions/h1, canonical targets |
 | **Shopify** | collection-aware product links, canonical test on `/collections/all/products/…` and `?variant=`, pagination canonicals, indexable filter/tag pages, legacy ScriptTag apps (`asyncLoad`), Product JSON-LD on product pages, unsized CDN images, default robots.txt.liquid rules, sitemap index children, `.myshopify.com` → primary domain redirect |
+| **Dead product URLs** | deleted/archived products still linked from other sites, ranked by linking sites, existing redirect chains/loops, plus a ready-to-import Shopify `redirects.csv` (needs your Search Console or backlink export) |
 | **AI crawlers** | which AI bots robots.txt blocks (GPTBot, ClaudeBot, PerplexityBot, Google-Extended…) |
 
 Full rule list with IDs, thresholds and fixes: [`starter-guide.md`](shopify-seo-audit/references/starter-guide.md) · [`advanced.md`](shopify-seo-audit/references/advanced.md) · [`shopify.md`](shopify-seo-audit/references/shopify.md)
@@ -43,6 +44,21 @@ python3 $S https://store.com --crawl --limit 500 \
 python3 $S https://store.com --crawl --psi --psi-limit 5   # + Core Web Vitals (set PSI_API_KEY)
 python3 $S ./page.html                                     # local HTML
 ```
+### Dead product URLs with backlinks
+A crawl can't find deleted pages, so give the tool your old URLs:
+
+```bash
+# 1. Search Console → Pages → "Not found (404)" → Export
+# 2. Search Console → Links → Top linked pages → Export   (adds linking-site counts)
+python3 $S https://store.com --old-urls gsc-404.csv --old-urls top-linked.csv --redirects-dir out --md report.md
+```
+Ahrefs, Semrush and Moz CSVs and plain URL lists work too, because columns are detected by header name. You get:
+- a report section ranking dead product URLs by linking sites, with a suggested target, confidence and reason for each
+- `out/redirects.csv` (`Redirect from,Redirect to`, high-confidence rows only), to import in **Shopify admin → Content → Menus → URL redirects → Import**
+- `out/redirects-review.csv` for medium, low and no-match rows to check by hand
+
+The check is read-only, so the store is never changed. Shopify redirects only take effect when the old URL no longer loads a page, and archived or draft products need redirects just like deleted ones. *Idea by Andrew Blase Obrigewitsch.*
+
 | Flag | Meaning |
 |---|---|
 | `--crawl` | sitemap (incl. Shopify sitemap index) + follow internal links |
@@ -51,6 +67,8 @@ python3 $S ./page.html                                     # local HTML
 | `--limit N` | max URLs (default 300) |
 | `--workers N` / `--delay S` | concurrency / politeness (default 4 / 0.2 s) |
 | `--psi` `--psi-key` `--psi-limit` | PageSpeed Insights v5 (mobile) |
+| `--old-urls FILE` | old URL export for the dead product URL check (repeatable) |
+| `--redirects-dir DIR` | where `redirects.csv` and `redirects-review.csv` are written (default: current folder) |
 | `--md` / `--json` | write a Markdown report / raw JSON |
 | `--detail` | per-page findings in the console |
 
@@ -64,10 +82,11 @@ Sample report: [`examples/sample-report.md`](examples/sample-report.md)
 ```bash
 python3 -m unittest discover -s tests -v
 ```
-Offline fixtures cover a deliberately broken Shopify product page and a clean article page.
+Offline fixtures cover a deliberately broken Shopify product page, a clean article page, and mocked stores and exports for the dead product URL check: every input format, duplicates, 404/410/429, timeouts, existing redirects, loops, no-match URLs, missing link counts and the exact CSV headers.
 
 ## Credits & license
 - Rules follow Google Search Central's [SEO Starter Guide](https://developers.google.com/search/docs/fundamentals/seo-starter-guide) (paraphrased; see Google's site for the original, licensed CC BY 4.0). This project is **not affiliated with or endorsed by Google or Shopify**.
+- Dead product URLs with backlinks check (SHP-11): idea by Andrew Blase Obrigewitsch.
 - Code: MIT © 2026 Hash Developers.
 
 Built by **[Hash Developers](https://hashdevelopers.com)**, a Shopify development studio with 8+ years and 560+ stores built. Need the issues fixed? [Get in touch](https://hashdevelopers.com/contact.html).
